@@ -40,7 +40,7 @@ impl ArbContext {
         latest_ledger: Arc<LatestLedgerCache>,
         vault_balances: Arc<VaultBalanceCache>,
     ) -> Result<Self> {
-        let quote_client = QuoteApiClient::from_config(&config);
+        let quote_client = QuoteApiClient::from_config(&config)?;
         let xlm_usdc_price = Arc::new(XlmUsdcPrice::new(config.xlm_usdc_price_e7));
         Self::connect_with_resources(config, latest_ledger, vault_balances, quote_client, xlm_usdc_price).await
     }

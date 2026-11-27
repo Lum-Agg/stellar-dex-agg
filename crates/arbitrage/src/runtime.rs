@@ -32,7 +32,7 @@ impl ArbRuntime {
             CallerPool::from_config(config.mnemonic_path.as_deref(), &config.caller_indices, &secret_keys)?;
 
         let dedup_secs = config.submit_dedup_secs;
-        let quote_client = QuoteApiClient::from_config(&config);
+        let quote_client = QuoteApiClient::from_config(&config)?;
         let xlm_usdc_price = Arc::new(XlmUsdcPrice::new(config.xlm_usdc_price_e7));
         let submission_ledger = config
             .submission_db_path

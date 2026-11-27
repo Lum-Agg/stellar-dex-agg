@@ -10,6 +10,7 @@ pub mod economics;
 pub mod execute;
 pub mod invoke;
 pub mod keypair;
+pub mod local_quote;
 pub mod optimize;
 pub mod pipeline;
 pub mod prepare;

@@ -96,6 +96,13 @@ async fn main() -> Result<()> {
         .init();
 
     let config = ArbConfig::from_env()?;
+    for base in &config.base_tokens {
+        info!(
+            base = %base.canonical(),
+            max_amount_in = config.max_amount_in_for(&base.canonical()),
+            "configured base input ceiling (also capped by vault balance)"
+        );
+    }
     let runtime = Arc::new(ArbRuntime::from_config(config)?);
     runtime.log_startup();
 

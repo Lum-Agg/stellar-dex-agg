@@ -21,6 +21,10 @@ path = "src/bin/clean_caller_trustlines.rs"
 name = "quote-sim-probe"
 path = "src/bin/quote_sim_probe.rs"
 
+[[bin]]
+name = "local-quote-bench"
+path = "src/bin/local_quote_bench.rs"
+
 [dependencies]
 market-snapshot = { path = "../market-snapshot" }
 router-engine = { path = "../router-engine" }

@@ -15,6 +15,7 @@ const QUOTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub struct QuoteApiClient {
+    pub local_market: Option<std::sync::Arc<crate::local_quote::LocalMarket>>,
     base_urls: Vec<String>,
     next: std::sync::Arc<AtomicUsize>,
     http: reqwest::Client,
@@ -76,14 +77,21 @@ impl QuoteApiClient {
                 .collect()
         };
         Self {
+            local_market: None,
             base_urls,
             next: std::sync::Arc::new(AtomicUsize::new(0)),
             http: reqwest::Client::new(),
         }
     }
 
-    pub fn from_config(config: &ArbConfig) -> Self {
-        Self::new(config.quote_api_urls.clone())
+    pub fn from_config(config: &ArbConfig) -> Result<Self> {
+        let mut client = Self::new(config.quote_api_urls.clone());
+        if config.local_quote_config.is_some() {
+            client.local_market = Some(std::sync::Arc::new(crate::local_quote::LocalMarket::from_config(
+                config,
+            )?));
+        }
+        Ok(client)
     }
 
     fn next_base_url(&self) -> &str {
@@ -168,8 +176,8 @@ impl QuoteApiClient {
         for sub in &leg.route.sub_orders {
             let first = sub.path.tokens.first().map(TokenId::canonical);
             let last = sub.path.tokens.last().map(TokenId::canonical);
-            if first.as_deref() != Some(token_in.canonical().as_str()) ||
-                last.as_deref() != Some(token_out.canonical().as_str())
+            if first.as_deref() != Some(token_in.canonical().as_str())
+                || last.as_deref() != Some(token_out.canonical().as_str())
             {
                 return Err(anyhow!("quote-api sub_route token endpoints mismatch"));
             }

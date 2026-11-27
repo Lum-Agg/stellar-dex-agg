@@ -50,25 +50,8 @@ pub async fn evaluate_bridge_pair(
         return Ok(None);
     }
 
-    let probe = match quote_round_trip(ctx, base, bridge, ctx.config.probe_amount_in).await {
-        Ok(probe) => probe,
-        Err(error) => {
-            stats.quote_failed.fetch_add(1, Ordering::Relaxed);
-            stats.record_bridge_quote_failed(&bridge_id);
-            debug!(
-                base = %base.canonical(),
-                bridge = %bridge.canonical(),
-                error = %error,
-                "round-trip quote failed"
-            );
-            return Ok(None);
-        }
-    };
-
-    // Always size-search when enabled — small probe can be flat while a larger
-    // size clears ARB_MIN_PROFIT (still gated below after optimize).
-    let quote = if ctx.config.optimize_amount {
-        optimize_round_trip(
+    let quote = if ctx.quote_client.local_market.is_some() {
+        match optimize_round_trip(
             ctx,
             base,
             bridge,
@@ -77,9 +60,47 @@ pub async fn evaluate_bridge_pair(
             ctx.config.sample_count,
         )
         .await
-        .unwrap_or(probe)
+        {
+            Some(quote) => quote,
+            None => {
+                stats.quote_failed.fetch_add(1, Ordering::Relaxed);
+                stats.record_bridge_quote_failed(&bridge_id);
+                return Ok(None);
+            }
+        }
     } else {
-        probe
+        let probe = match quote_round_trip(ctx, base, bridge, ctx.config.probe_amount_in).await {
+            Ok(probe) => probe,
+            Err(error) => {
+                stats.quote_failed.fetch_add(1, Ordering::Relaxed);
+                stats.record_bridge_quote_failed(&bridge_id);
+                debug!(
+                    base = %base.canonical(),
+                    bridge = %bridge.canonical(),
+                    error = %error,
+                    "round-trip quote failed"
+                );
+                return Ok(None);
+            }
+        };
+
+        // Always size-search when enabled — small probe can be flat while a larger
+        // size clears ARB_MIN_PROFIT (still gated below after optimize).
+        let quote = if ctx.config.optimize_amount {
+            optimize_round_trip(
+                ctx,
+                base,
+                bridge,
+                ctx.config.min_amount_in,
+                max_in,
+                ctx.config.sample_count,
+            )
+            .await
+            .unwrap_or(probe)
+        } else {
+            probe
+        };
+        quote
     };
 
     let profit = quote.profit();

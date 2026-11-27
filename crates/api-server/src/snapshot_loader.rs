@@ -1,7 +1,7 @@
 use {
-    crate::{config::AppConfig, state::sanitize_cached_pairs},
+    crate::config::AppConfig,
     anyhow::Result,
-    market_snapshot::{MarketSnapshot, TradingPairSnapshot},
+    market_snapshot::MarketSnapshot,
     router_engine::{path_finder::PathFinderConfig, split_optimizer::SplitConfig, QuoteEngine},
 };
 
@@ -19,18 +19,6 @@ pub fn path_finder_config_from_app(config: &AppConfig) -> PathFinderConfig {
     }
 }
 
-fn snapshot_pair_to_trading(pair: &TradingPairSnapshot, source: &str) -> router_engine::TradingPair {
-    router_engine::TradingPair {
-        token_a: router_engine::TokenId::from_str_auto(&pair.token_a),
-        token_b: router_engine::TokenId::from_str_auto(&pair.token_b),
-        source: source.to_string(),
-        pool_address: pair.pool_address.clone(),
-        fee_bps: pair.fee_bps,
-        reserve_a: None,
-        reserve_b: None,
-    }
-}
-
 pub async fn build_engine_from_snapshot(config: &AppConfig, snapshot: &MarketSnapshot) -> Result<QuoteEngine> {
     let split_config = SplitConfig {
         split_threshold_bps: config.split_threshold_bps,
@@ -39,19 +27,7 @@ pub async fn build_engine_from_snapshot(config: &AppConfig, snapshot: &MarketSna
         max_splits: config.max_splits,
         ..SplitConfig::default()
     };
-    let engine = QuoteEngine::new(path_finder_config_from_app(config), split_config);
-
-    for source in &snapshot.sources {
-        let trading_pairs = source
-            .pairs
-            .iter()
-            .map(|pair| snapshot_pair_to_trading(pair, &source.source))
-            .collect::<Vec<_>>();
-        let trading_pairs = sanitize_cached_pairs(&source.source, trading_pairs);
-        engine.update_pairs_from_cache(&source.source, &trading_pairs).await;
-    }
-
-    Ok(engine)
+    Ok(router_engine::snapshot::build_engine(snapshot, path_finder_config_from_app(config), split_config).await)
 }
 
 #[cfg(test)]

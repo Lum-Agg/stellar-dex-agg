@@ -54,9 +54,25 @@ pub async fn optimize_round_trip(
 ) -> Option<RoundTripQuote> {
     let candidates = build_candidate_inputs(min_in, max_in, sample_count);
     let mut best: Option<RoundTripQuote> = None;
+    let local = if let Some(market) = &ctx.quote_client.local_market {
+        match market.prepare(&ctx.config, base, bridge).await {
+            Ok(pair) => Some(pair),
+            Err(error) => {
+                tracing::warn!(%error, "local sizing snapshot unavailable; skip pair");
+                return None;
+            }
+        }
+    } else {
+        None
+    };
 
     for amount_in in candidates {
-        let Ok(quote) = quote_round_trip(ctx, base, bridge, amount_in).await else {
+        let result = if let Some(pair) = &local {
+            pair.quote(amount_in).await
+        } else {
+            quote_round_trip(ctx, base, bridge, amount_in).await
+        };
+        let Ok(quote) = result else {
             continue;
         };
         let profit = quote.profit();
@@ -67,6 +83,9 @@ pub async fn optimize_round_trip(
         }
     }
 
+    if let (Some(pair), Some(quote)) = (&local, &mut best) {
+        pair.refresh_freshness(quote);
+    }
     best
 }
 

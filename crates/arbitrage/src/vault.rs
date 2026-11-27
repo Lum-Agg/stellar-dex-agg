@@ -64,10 +64,10 @@ impl VaultBalanceCache {
     }
 }
 
-/// Trade-size ceiling: `min(ARB_MAX_AMOUNT_IN, vault_base_balance)` when vault
+/// Trade-size ceiling: `min(per_asset_config_limit, vault_base_balance)` when vault
 /// is configured; otherwise config only.
 pub async fn resolve_max_amount_in(ctx: &ArbContext, base_token: &str) -> u128 {
-    let cfg_max = ctx.config.max_amount_in;
+    let cfg_max = ctx.config.max_amount_in_for(base_token);
     let Some(vault) = ctx.config.vault_contract.as_deref() else {
         return cfg_max;
     };

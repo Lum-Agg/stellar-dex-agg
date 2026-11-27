@@ -356,16 +356,18 @@ impl QuoteEngine {
         // 2. Get quotes for each path at full amount (parallel — paths are
         //    independent).
         let adapters = self.adapters.read().await.clone();
-        let hydration_owned = hydration.cloned();
         let amount_in = request.amount_in;
         let quoted_paths: Vec<QuotedPath> = futures::future::join_all(paths.iter().map(|path| {
-            let path = path.clone();
-            let adapters = adapters.clone();
-            let hydration = hydration_owned.clone();
+            // These futures are joined here, not spawned: immutable pool/tick
+            // state can be borrowed instead of deep-cloned once per path.
+            let adapters = &adapters;
             async move {
-                self.quote_path(&path, amount_in, &adapters, hydration.as_ref())
+                self.quote_path(path, amount_in, adapters, hydration)
                     .await
-                    .map(|quote| QuotedPath { path, quote })
+                    .map(|quote| QuotedPath {
+                        path: path.clone(),
+                        quote,
+                    })
             }
         }))
         .await
@@ -420,7 +422,6 @@ impl QuoteEngine {
             None
         } else {
             let adapters_clone = adapters.clone();
-            let hydration_owned = hydration.cloned();
             let quote_cache = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::<
                 (String, u128),
                 Option<Quote>,
@@ -436,7 +437,7 @@ impl QuoteEngine {
                         |path, amount| {
                             let adapters_ref = adapters_clone.clone();
                             let path_clone = path.clone();
-                            let hydration_ref = hydration_owned.as_ref();
+                            let hydration_ref = hydration;
                             let cache = quote_cache.clone();
                             async move {
                                 let bucket = if amount == 0 {

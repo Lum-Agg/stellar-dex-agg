@@ -50,6 +50,17 @@ mod tests {
     "#;
 
     #[test]
+    fn arbitrage_accepts_per_asset_input_limits() {
+        let config: crate::arbitrage::Scanner = toml::from_str(
+            "max_amount_in = 5000000000\nmax_amount_in_xlm = 20000000000\nmax_amount_in_usdc = 5000000000\n",
+        )
+        .unwrap();
+        assert_eq!(config.max_amount_in, Some(5_000_000_000));
+        assert_eq!(config.max_amount_in_xlm, Some(20_000_000_000));
+        assert_eq!(config.max_amount_in_usdc, Some(5_000_000_000));
+    }
+
+    #[test]
     fn embedded_config_does_not_require_redis() {
         let config: AggregatorConfig = toml::from_str(EMBEDDED).unwrap();
         assert!(config.validate_embedded().is_ok());

@@ -16,6 +16,8 @@ pub struct ArbConfig {
     /// LumAgg quote-api base URLs (round-robin). Same stack as
     /// `lumagg-api@{3100..3103}`.
     pub quote_api_urls: Vec<String>,
+    /// Optional aggregator TOML: reuse its Redis and routing settings for local sizing.
+    pub local_quote_config: Option<String>,
     /// Deployed LumAgg aggregator contract (round_trip_swap target).
     pub aggregator_contract: Option<String>,
     /// Optional arb vault; when set, txs call vault.execute_round_trip instead
@@ -60,6 +62,8 @@ pub struct ArbConfig {
     pub optimize_amount: bool,
     pub min_amount_in: u128,
     pub max_amount_in: u128,
+    pub max_amount_in_xlm: Option<u128>,
+    pub max_amount_in_usdc: Option<u128>,
     pub sample_count: usize,
     /// Maximum accepted quote snapshot age before execution (milliseconds).
     /// A missing age remains compatible with older quote APIs.
@@ -239,6 +243,7 @@ impl ArbConfig {
             .filter(|v| !v.trim().is_empty());
 
         Ok(Self {
+            local_quote_config: std::env::var("ARB_LOCAL_QUOTE_CONFIG").ok().filter(|s| !s.is_empty()),
             quote_api_urls,
             aggregator_contract,
             vault_contract,
@@ -266,6 +271,8 @@ impl ArbConfig {
             optimize_amount,
             min_amount_in,
             max_amount_in,
+            max_amount_in_xlm: optional_amount("ARB_MAX_AMOUNT_IN_XLM")?,
+            max_amount_in_usdc: optional_amount("ARB_MAX_AMOUNT_IN_USDC")?,
             sample_count,
             max_quote_age_ms,
             submit_tx,
@@ -274,6 +281,16 @@ impl ArbConfig {
             submit_dedup_secs,
             submission_db_path,
         })
+    }
+
+    /// Configured input ceiling before applying the live vault balance cap.
+    pub fn max_amount_in_for(&self, base_token: &str) -> u128 {
+        base_amount_limit(
+            base_token,
+            self.max_amount_in,
+            self.max_amount_in_xlm,
+            self.max_amount_in_usdc,
+        )
     }
 
     /// Post-fee net profit floor for `base_token` (base units).
@@ -288,6 +305,37 @@ impl ArbConfig {
 }
 
 const DEFAULT_QUOTE_API_PORTS: &[u16] = &[3100, 3101, 3102, 3103];
+
+fn optional_amount(key: &str) -> Result<Option<u128>> {
+    std::env::var(key)
+        .ok()
+        .map(|value| value.parse().with_context(|| format!("invalid {key}")))
+        .transpose()
+}
+
+fn base_amount_limit(base: &str, fallback: u128, xlm: Option<u128>, usdc: Option<u128>) -> u128 {
+    match base {
+        crate::economics::XLM_SAC => xlm.unwrap_or(fallback),
+        crate::economics::USDC_SAC => usdc.unwrap_or(fallback),
+        _ => fallback,
+    }
+}
+
+#[cfg(test)]
+mod amount_limit_tests {
+    use super::*;
+
+    #[test]
+    fn per_asset_limits_do_not_raise_other_assets() {
+        use crate::economics::{USDC_SAC, XLM_SAC};
+        assert_eq!(base_amount_limit(XLM_SAC, 500, Some(2000), None), 2000);
+        assert_eq!(base_amount_limit(USDC_SAC, 500, Some(2000), None), 500);
+        assert_eq!(base_amount_limit(USDC_SAC, 500, Some(2000), Some(300)), 300);
+        assert_eq!(base_amount_limit("other", 500, Some(2000), Some(300)), 500);
+        assert_eq!(base_amount_limit(XLM_SAC, 500, None, None), 500);
+        assert_eq!(base_amount_limit(XLM_SAC, 500, Some(0), None), 0);
+    }
+}
 
 fn parse_quote_api_urls_from_env() -> Vec<String> {
     if let Ok(raw) = std::env::var("ARB_QUOTE_API_URLS") {

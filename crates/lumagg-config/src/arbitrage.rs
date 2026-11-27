@@ -24,6 +24,7 @@ pub struct ArbitrageConfig {
 pub struct Network {
     pub rpc_url: String,
     pub quote_api_urls: Vec<String>,
+    pub local_quote_config: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -69,6 +70,8 @@ pub struct Scanner {
     pub optimize_amount: Option<bool>,
     pub min_amount_in: Option<u128>,
     pub max_amount_in: Option<u128>,
+    pub max_amount_in_xlm: Option<u128>,
+    pub max_amount_in_usdc: Option<u128>,
     pub sample_count: Option<usize>,
     pub max_quote_age_ms: Option<u64>,
 }
@@ -114,6 +117,7 @@ impl ArbitrageConfig {
     }
 
     pub fn apply(&self) {
+        set_option("ARB_LOCAL_QUOTE_CONFIG", &self.network.local_quote_config);
         set("RPC_URL", &self.network.rpc_url);
         set("ARB_QUOTE_API_URLS", self.network.quote_api_urls.join(","));
         set("ARB_AGGREGATOR_CONTRACT", &self.contracts.aggregator);
@@ -151,6 +155,8 @@ impl ArbitrageConfig {
         set_option("ARB_OPTIMIZE_AMOUNT", &self.scanner.optimize_amount);
         set_option("ARB_MIN_AMOUNT_IN", &self.scanner.min_amount_in);
         set_option("ARB_MAX_AMOUNT_IN", &self.scanner.max_amount_in);
+        set_option("ARB_MAX_AMOUNT_IN_XLM", &self.scanner.max_amount_in_xlm);
+        set_option("ARB_MAX_AMOUNT_IN_USDC", &self.scanner.max_amount_in_usdc);
         set_option("ARB_SAMPLE_COUNT", &self.scanner.sample_count);
         set_option("ARB_MAX_QUOTE_AGE_MS", &self.scanner.max_quote_age_ms);
 
