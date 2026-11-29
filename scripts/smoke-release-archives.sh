@@ -56,6 +56,8 @@ done
 test -x "$arb/lumagg-arbitrage-bot"
 test -f "$arb/README.md"
 test -f "$arb/arbitrage-configuration.md"
+test -f "$arb/arb-local-sizing.md"
+test -f "$arb/arb-submission-recovery.md"
 test -f "$arb/lumagg-arbitrage.toml"
 test -f "$arb/lumagg-arbitrage.service"
 

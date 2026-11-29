@@ -4,6 +4,8 @@ quote_api_urls = [
   "http://127.0.0.1:3100",
   "http://127.0.0.1:3101",
 ]
+# Optional local sizing; see arb-local-sizing.md. HTTP remains the default.
+# local_quote_config = "/etc/lumagg/lumagg-aggregator.toml"
 
 [contracts]
 aggregator = "CHANGE_ME"
@@ -36,7 +38,11 @@ worker_count = 8
 optimize_amount = true
 # min_amount_in = 100000000
 max_amount_in = 5000000000
+# Optional per-asset ceilings (7 decimals), also capped by the live vault balance.
+# max_amount_in_xlm = 20000000000
+# max_amount_in_usdc = 5000000000
 sample_count = 10
+# Production currently uses 40 samples; increase after measuring local CPU cost.
 # Execution skips quotes whose live pool state is older than this value.
 # Falls back to route snapshot age when live pool age is unavailable.
 max_quote_age_ms = 30000
