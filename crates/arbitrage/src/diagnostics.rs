@@ -297,6 +297,7 @@ pub fn spawn_persistence(runtime: SharedRuntime) {
         return;
     };
     let book = runtime.stats.simulations.clone();
+    let funnel = runtime.stats.funnel.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -304,7 +305,13 @@ pub fn spawn_persistence(runtime: SharedRuntime) {
             interval.tick().await;
             let book = book.clone();
             let ledger = ledger.clone();
-            if let Err(error) = tokio::task::spawn_blocking(move || flush(&book, &ledger)).await {
+            let funnel = funnel.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || {
+                flush(&book, &ledger);
+                crate::funnel::flush(&funnel, &ledger);
+            })
+            .await
+            {
                 tracing::warn!(%error, "simulation diagnostics writer stopped unexpectedly");
             }
         }
@@ -353,6 +360,7 @@ pub struct DiagnosticRow {
 
 #[derive(Debug, Serialize)]
 pub struct DiagnosticReport {
+    funnel: crate::funnel::Report,
     since_unix: i64,
     earliest_retained_day: Option<i64>,
     latest_retained_day: Option<i64>,
@@ -373,7 +381,7 @@ pub fn read_report(path: &Path) -> Result<DiagnosticReport> {
         transaction.query_row("SELECT MIN(day), MAX(day), COUNT(*) FROM simulation_metrics", [], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?;
-    let report = DiagnosticReport { since_unix: since, earliest_retained_day, latest_retained_day, retained_rows,
+    let report = DiagnosticReport { funnel: crate::funnel::read(&transaction, since)?, since_unix: since, earliest_retained_day, latest_retained_day, retained_rows,
         notes: ["Current UTC day and preceding six days; top 20 groups per scope by attempt count. Retention caps may shorten coverage.",
             "Venue/pool rows describe route membership, not hop-level fault attribution; do not sum memberships as distinct attempts.",
             "Only prepared candidates are sampled; outputs may be recovered from failed simulation diagnostics. Positive gap means optimistic quote; gaps capped at +/-1000000 bps. Amount buckets use raw base units."],
@@ -560,12 +568,32 @@ mod tests {
         let path = temporary_path("reopen");
         let ledger = SubmissionLedger::open(&path).unwrap();
         flush(&sample_book(), &ledger);
+        let stats = crate::stats::ArbStats::default();
+        for outcome in [
+            SimOutcome::Ready,
+            SimOutcome::FeeRejected,
+            SimOutcome::EconomicFailure,
+            SimOutcome::StructuralFailure,
+            SimOutcome::PrepareError,
+        ] {
+            stats.record_simulation(&quote(100_000_000), outcome, None, 12);
+        }
+        crate::funnel::flush(&stats.funnel, &ledger);
         drop(ledger);
         let report = read_report(&path).unwrap();
         assert_eq!(report.pairs[0].attempts, 3);
         assert_eq!(report.pairs[0].avg_gap_bps, Some(125.0));
         assert_eq!(report.pools.len(), 2);
         assert!(serde_json::to_string(&report).unwrap().contains("route membership"));
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["funnel"]["available"], true);
+        let rows = json["funnel"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 5);
+        for row in rows {
+            assert_eq!(row["stage"], "simulation_and_fee_check");
+            assert_eq!(row["count"], 1);
+            assert_eq!(row["avg_ms"], 12.0);
+        }
         let _ = std::fs::remove_file(path);
         let missing = temporary_path("missing");
         assert!(read_report(&missing).is_err());

@@ -19,6 +19,7 @@ use {
 
 #[derive(Debug, Default)]
 pub struct ArbStats {
+    pub funnel: Arc<crate::funnel::FunnelBook>,
     pub simulations: Arc<crate::diagnostics::SimulationBook>,
     /// Per-bridge funnel counters. Kept separate from the scalar snapshot so
     /// the hot-path reporter remains cheap and backwards-compatible.
@@ -85,6 +86,19 @@ impl ArbStats {
         elapsed_ms: u64,
     ) {
         self.simulations.record(quote, outcome, output, elapsed_ms);
+        self.funnel.record(
+            crate::funnel::Stage::Simulation,
+            &quote.base.canonical(),
+            &quote.bridge.canonical(),
+            match outcome {
+                crate::diagnostics::SimOutcome::Ready => crate::funnel::Outcome::Passed,
+                crate::diagnostics::SimOutcome::FeeRejected => crate::funnel::Outcome::FeeRejected,
+                crate::diagnostics::SimOutcome::EconomicFailure => crate::funnel::Outcome::EconomicFailure,
+                crate::diagnostics::SimOutcome::StructuralFailure => crate::funnel::Outcome::StructuralFailure,
+                crate::diagnostics::SimOutcome::PrepareError => crate::funnel::Outcome::PrepareError,
+            },
+            Some(elapsed_ms),
+        );
         if let Some(output) = output {
             self.record_quote_sim_gap(quote.amount_in, quote.amount_out, output);
         }
@@ -268,10 +282,10 @@ fn aggregator_error_reason(error: &str) -> Option<&'static str> {
     // Nested DEX/SAC errors may use the same number, so never classify a
     // bare `Error(Contract, #N)` as an Aggregator error.
     let lower = error.to_ascii_lowercase();
-    let from_aggregator = lower.contains("bd0057e921bacc464f7773ee93a6d33990fb8121b59ba3375f7b384f7d48d1a5") ||
-        error.contains("1a51af0ee587183fd50206e1e690d62f760de7c857ed36b21ea66875f6e68308") ||
-        lower.contains("cc6qav7jeg5myrspo5z65e5g2m4zb64beg2zxizxl55tqt35jdi2lc6k") ||
-        lower.contains("cdji26dxfq4md7vica3q6negwf53a3z6ik7wtnmq6uzuhl5xgqmekjre");
+    let from_aggregator = lower.contains("bd0057e921bacc464f7773ee93a6d33990fb8121b59ba3375f7b384f7d48d1a5")
+        || error.contains("1a51af0ee587183fd50206e1e690d62f760de7c857ed36b21ea66875f6e68308")
+        || lower.contains("cc6qav7jeg5myrspo5z65e5g2m4zb64beg2zxizxl55tqt35jdi2lc6k")
+        || lower.contains("cdji26dxfq4md7vica3q6negwf53a3z6ik7wtnmq6uzuhl5xgqmekjre");
     if !from_aggregator {
         return None;
     }
@@ -602,6 +616,7 @@ pub fn spawn_stats_reporter(runtime: SharedRuntime, interval: Duration) {
                 chain_failure_breakdown = ?runtime.stats.chain_failure_breakdown(6),
                 failed_route_breakdown = ?runtime.stats.failed_route_breakdown(5),
                 diagnostic_dropped_dimensions = runtime.stats.simulations.dropped_dimensions.load(Ordering::Relaxed),
+                funnel_dropped_events = runtime.stats.funnel.dropped_events.load(Ordering::Relaxed),
                 "arb stats summary"
             );
         }

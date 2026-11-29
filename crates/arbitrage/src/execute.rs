@@ -7,6 +7,7 @@ use {
         config::ArbConfig,
         context::ArbContext,
         diagnostics::SimOutcome,
+        funnel::{Outcome, Stage},
         invoke::{
             build_execute_round_trip_op, build_raw_envelope_xdr, build_round_trip_swap_op, min_amount_out_break_even,
         },
@@ -101,26 +102,53 @@ fn build_op_for_quote(
 /// This stage can perform several quote calls. Keeping it outside the caller
 /// guard prevents slow market-data or validation requests from starving all
 /// accounts in the pool.
-async fn select_execution_quote(ctx: &ArbContext, opp: &ArbOpportunity) -> Result<Option<RoundTripQuote>> {
+async fn select_execution_quote(
+    ctx: &ArbContext,
+    opp: &ArbOpportunity,
+    stats: &ArbStats,
+) -> Result<Option<RoundTripQuote>> {
+    let base = opp.quote.base.canonical();
+    let bridge = opp.quote.bridge.canonical();
+    let eligible = stats.funnel.start(Stage::Eligibility, &base, &bridge);
     let Some(initial) = quote_for_execute(ctx, opp).await else {
+        eligible.finish(Outcome::Rejected);
         return Ok(None);
     };
+    eligible.finish(Outcome::Passed);
     let mut quote = initial.clone();
 
     if ctx.config.optimize_amount {
-        let refreshed = quote_round_trip(ctx, &quote.base, &quote.bridge, quote.amount_in).await?;
+        let timer = stats.funnel.start(Stage::Refresh, &base, &bridge);
+        let refreshed = match quote_round_trip(ctx, &quote.base, &quote.bridge, quote.amount_in).await {
+            Ok(q) => q,
+            Err(error) => {
+                timer.finish(Outcome::QuoteError);
+                return Err(error);
+            }
+        };
         if refreshed.profit() < ctx.config.min_profit_for(&quote.base.canonical()) {
+            timer.finish(Outcome::BelowProfit);
             return Ok(None);
         }
+        timer.finish(Outcome::Passed);
         quote = refreshed;
     }
 
     if !ctx.config.on_chain_validate {
+        let timer = stats.funnel.start(Stage::HopValidation, &base, &bridge);
         let validated =
-            quote_round_trip_with_validation(ctx, &quote.base, &quote.bridge, quote.amount_in, true).await?;
+            match quote_round_trip_with_validation(ctx, &quote.base, &quote.bridge, quote.amount_in, true).await {
+                Ok(q) => q,
+                Err(error) => {
+                    timer.finish(Outcome::QuoteError);
+                    return Err(error);
+                }
+            };
         if validated.profit() < ctx.config.min_profit_for(&quote.base.canonical()) {
+            timer.finish(Outcome::BelowProfit);
             return Ok(None);
         }
+        timer.finish(Outcome::Passed);
         quote = validated;
     }
 
@@ -130,8 +158,10 @@ async fn select_execution_quote(ctx: &ArbContext, opp: &ArbOpportunity) -> Resul
     let pool_state_age_ms = quote.pool_state_age_ms();
     let route_snapshot_age_ms = quote.quote_snapshot_age_ms();
     let freshness_age_ms = quote_freshness_age_ms(pool_state_age_ms, route_snapshot_age_ms);
+    let freshness = stats.funnel.start(Stage::Freshness, &base, &bridge);
     if let Some(age_ms) = freshness_age_ms {
         if age_ms > ctx.config.max_quote_age_ms {
+            freshness.finish(Outcome::Stale);
             warn!(
                 route = %quote.route_label(),
                 freshness_age_ms = age_ms,
@@ -143,6 +173,11 @@ async fn select_execution_quote(ctx: &ArbContext, opp: &ArbOpportunity) -> Resul
             return Ok(None);
         }
     }
+    freshness.finish(if freshness_age_ms.is_some() {
+        Outcome::Passed
+    } else {
+        Outcome::AgeUnknown
+    });
 
     Ok(Some(quote))
 }
@@ -246,12 +281,19 @@ pub async fn prepare_opportunity_tx(
                             "optimized size unprofitable on-chain — retry at probe size"
                         );
                         tried_probe_fallback = true;
+                        let fallback = stats.funnel.start(
+                            Stage::FallbackQuote,
+                            &quote.base.canonical(),
+                            &quote.bridge.canonical(),
+                        );
                         match quote_round_trip(ctx, &quote.base, &quote.bridge, ctx.config.min_amount_in).await {
                             Ok(probe) if probe.profit() >= ctx.config.min_profit_for(&quote.base.canonical()) => {
+                                fallback.finish(Outcome::Passed);
                                 quote = probe;
                                 continue;
                             }
                             Ok(_) => {
+                                fallback.finish(Outcome::BelowProfit);
                                 stats
                                     .txs_sim_profit_rejected
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -261,6 +303,7 @@ pub async fn prepare_opportunity_tx(
                                 return Ok(None);
                             }
                             Err(e) => {
+                                fallback.finish(Outcome::QuoteError);
                                 warn!(error = %e, "probe-size re-quote failed");
                             }
                         }
@@ -442,23 +485,47 @@ pub async fn try_execute_opportunity(
     submission_ledger: Option<Arc<crate::submission_ledger::SubmissionLedger>>,
     dry_run: bool,
 ) -> Result<bool> {
-    let Some(quote) = select_execution_quote(ctx, opp).await? else {
+    let Some(quote) = select_execution_quote(ctx, opp, stats.as_ref()).await? else {
         return Ok(false);
     };
 
+    let base = quote.base.canonical();
+    let bridge = quote.bridge.canonical();
+    let caller = stats.funnel.start(Stage::Caller, &base, &bridge);
     let Some(guard) = caller_pool.try_acquire().await else {
+        caller.finish(Outcome::Busy);
         stats.caller_busy.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         warn!(route = %opp.route_label, "all callers busy, dropping opportunity");
         return Ok(false);
     };
+    caller.finish(Outcome::Passed);
 
-    let Some(prepared) = prepare_opportunity_tx(ctx, opp, &quote, &guard.public_key(), stats.as_ref()).await? else {
+    let preparing = stats.funnel.start(Stage::Prepare, &base, &bridge);
+    let result = prepare_opportunity_tx(ctx, opp, &quote, &guard.public_key(), stats.as_ref()).await;
+    let prepared = match result {
+        Ok(p) => {
+            preparing.finish(if p.is_some() {
+                Outcome::Passed
+            } else {
+                Outcome::Rejected
+            });
+            p
+        }
+        Err(error) => {
+            preparing.finish(Outcome::Error);
+            return Err(error);
+        }
+    };
+    let Some(prepared) = prepared else {
         return Ok(false);
     };
 
     stats.txs_prepared.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
     if !prepared.simulated {
+        stats
+            .funnel
+            .record(Stage::Submit, &base, &bridge, Outcome::Disabled, None);
         stats
             .txs_sim_rejected
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -467,6 +534,9 @@ pub async fn try_execute_opportunity(
     }
 
     if dry_run {
+        stats
+            .funnel
+            .record(Stage::Submit, &base, &bridge, Outcome::DryRun, None);
         stats.txs_dry_run.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let simulated_profit = prepared.simulated_amount_out.saturating_sub(prepared.amount_in);
         info!(
@@ -504,9 +574,9 @@ pub async fn try_execute_opportunity(
         .as_ref()
         .err()
         .is_some_and(|e| e.is::<crate::submit::BroadcastUncertain>());
-    let should_cooldown = submit_result.is_ok() ||
-        uncertain ||
-        submit_result
+    let should_cooldown = submit_result.is_ok()
+        || uncertain
+        || submit_result
             .as_ref()
             .err()
             .is_some_and(|e| e.to_string().contains("TRY_AGAIN_LATER"));
@@ -528,12 +598,12 @@ pub async fn try_execute_opportunity(
 /// quote envelope is wasted work).
 fn is_structural_sim_failure(err: &str) -> bool {
     let e = err.to_ascii_lowercase();
-    e.contains("invalidaction") ||
-        e.contains("unreachablecodereached") ||
-        (e.contains("vm call trapped") && e.contains("hosterror")) ||
-        e.contains("outside of the footprint") ||
-        e.contains("exceededlimit") ||
-        (e.contains("footprint") && (e.contains("hosterror") || e.contains("trapped")))
+    e.contains("invalidaction")
+        || e.contains("unreachablecodereached")
+        || (e.contains("vm call trapped") && e.contains("hosterror"))
+        || e.contains("outside of the footprint")
+        || e.contains("exceededlimit")
+        || (e.contains("footprint") && (e.contains("hosterror") || e.contains("trapped")))
 }
 
 const SIM_ERROR_SUMMARY_LIMIT: usize = 256;

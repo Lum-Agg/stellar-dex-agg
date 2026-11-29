@@ -60,6 +60,7 @@ impl SubmissionLedger {
              CREATE INDEX IF NOT EXISTS idx_submissions_submitted_at ON submissions(submitted_at);",
         )?;
         crate::diagnostics::initialize(&connection)?;
+        crate::funnel::initialize(&connection)?;
         // Keep existing production ledgers readable after adding venue-level
         // diagnostics. SQLite has no ADD COLUMN IF NOT EXISTS.
         let has_venue_route: bool = connection
@@ -117,6 +118,18 @@ impl SubmissionLedger {
     ) -> Result<()> {
         let mut connection = self.connection.lock().expect("submission ledger mutex poisoned");
         crate::diagnostics::persist(&mut connection, rows, now, max_rows)
+    }
+
+    pub(crate) fn persist_funnel_metrics(
+        &self,
+        rows: &[(crate::funnel::Key, crate::funnel::Aggregate)],
+        now: i64,
+    ) -> Result<()> {
+        let mut connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("submission ledger mutex poisoned"))?;
+        crate::funnel::persist(&mut connection, rows, now)
     }
 
     pub fn record_submitted(

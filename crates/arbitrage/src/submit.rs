@@ -4,6 +4,7 @@
 use {
     crate::{
         execute::PreparedArbTx,
+        funnel::{bridge_from_route, Outcome, Stage},
         keypair::ExecutorKeypair,
         prepare::rpc_server,
         settlement::{apply_settlement, Settlement},
@@ -135,11 +136,11 @@ pub(crate) fn decode_failure_diagnostics(events: Option<Vec<soroban_client::xdr:
     for event in events.unwrap_or_default() {
         let text = format!("{event:?}");
         let lower = text.to_ascii_lowercase();
-        if lower.contains("stringm(error)") ||
-            lower.contains("error(contract, #") ||
-            lower.contains("unreachablecodereached") ||
-            lower.contains("invalidaction") ||
-            lower.contains("exceededlimit")
+        if lower.contains("stringm(error)")
+            || lower.contains("error(contract, #")
+            || lower.contains("unreachablecodereached")
+            || lower.contains("invalidaction")
+            || lower.contains("exceededlimit")
         {
             messages.push(text);
         }
@@ -159,8 +160,18 @@ struct PollContext {
 /// Poll in background so caller mutex is not held (~6s ledger window).
 fn spawn_poll_outcome(rpc_url: String, ctx: PollContext, stats: Arc<ArbStats>, profit: Arc<crate::profit::ProfitBook>) {
     tokio::spawn(async move {
+        let window = stats.funnel.start(
+            Stage::ConfirmationWindow,
+            &ctx.tx.base_token,
+            bridge_from_route(&ctx.tx.route),
+        );
         match poll_transaction(&rpc_url, &ctx.tx.hash).await {
             Ok(outcome) => {
+                window.finish(if outcome.success {
+                    Outcome::Success
+                } else {
+                    Outcome::Failed
+                });
                 if let Err(error) =
                     apply_settlement(&ctx.tx, &outcome, ctx.submission_ledger.as_deref(), &stats, &profit)
                 {
@@ -168,6 +179,11 @@ fn spawn_poll_outcome(rpc_url: String, ctx: PollContext, stats: Arc<ArbStats>, p
                 }
             }
             Err(e) => {
+                window.finish(if e.to_string() == "tx status poll timeout" {
+                    Outcome::Unknown
+                } else {
+                    Outcome::Error
+                });
                 if e.to_string() == "tx status poll timeout" {
                     // A Soroban RPC may not expose the final result within the
                     // short observation window. This is unknown, not failure.
@@ -196,18 +212,30 @@ pub async fn submit_prepared(
     submission_ledger: Option<Arc<SubmissionLedger>>,
     poll_tx: bool,
 ) -> Result<()> {
+    let broadcast_timer = stats.funnel.start(
+        Stage::Submit,
+        &prepared.base_token,
+        bridge_from_route(&prepared.route_label),
+    );
     if !prepared.simulated {
+        broadcast_timer.finish(Outcome::Disabled);
         return Err(anyhow!(
             "refusing to submit non-simulated tx for route {}",
             prepared.route_label
         ));
     }
 
-    let (signed_tx, _) = sign_transaction(keypair, &prepared.unsigned_tx_xdr)?;
+    let (signed_tx, _) = match sign_transaction(keypair, &prepared.unsigned_tx_xdr) {
+        Ok(signed) => signed,
+        Err(error) => {
+            broadcast_timer.finish(Outcome::Error);
+            return Err(error);
+        }
+    };
     let hash = hex::encode(signed_tx.hash());
     // Save the hash before sending: a transport error may follow acceptance.
     if let Some(ledger) = &submission_ledger {
-        ledger.record_submitted(
+        if let Err(error) = ledger.record_submitted(
             &hash,
             &prepared.caller_public_key,
             &prepared.route_label,
@@ -219,12 +247,26 @@ pub async fn submit_prepared(
             prepared.estimated_fee_stroops,
             &prepared.base_token,
             prepared.xlm_price_e7,
-        )?;
+        ) {
+            broadcast_timer.finish(Outcome::Error);
+            return Err(error);
+        }
     }
     let uncertain_error = match broadcast(rpc_url, signed_tx).await {
-        Ok(_) => None,
-        Err(error) if error.is::<BroadcastUncertain>() => Some(error),
+        Ok(_) => {
+            broadcast_timer.finish(Outcome::Accepted);
+            None
+        }
+        Err(error) if error.is::<BroadcastUncertain>() => {
+            broadcast_timer.finish(Outcome::Unknown);
+            Some(error)
+        }
         Err(error) => {
+            broadcast_timer.finish(if error.to_string().contains("TRY_AGAIN_LATER") {
+                Outcome::Backpressure
+            } else {
+                Outcome::Rejected
+            });
             if let Some(ledger) = &submission_ledger {
                 ledger.finalize(&hash, "REJECTED", None, Some(0), None, Some(&error.to_string()))?;
             }
@@ -355,6 +397,10 @@ mod tests {
         assert_eq!(pending[0].hash, hex::encode(signed.hash()));
         assert_eq!(stats.snapshot().txs_failed, 0);
         assert_eq!(stats.snapshot().txs_submitted, 0);
+        let report = stats.funnel.test_report();
+        assert_eq!(report["rows"][0]["stage"], "broadcast");
+        assert_eq!(report["rows"][0]["outcome"], "unknown");
+        assert_eq!(report["rows"][0]["count"], 1);
     }
 
     #[test]

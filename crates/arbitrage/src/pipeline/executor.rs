@@ -31,7 +31,14 @@ impl Executor<ArbOpportunity> for TxExecutor {
         let runtime = self.runtime.clone();
 
         tokio::spawn(async move {
+            use crate::funnel::{Outcome, Stage};
+            let dispatch = runtime.stats.funnel.start(
+                Stage::Dispatch,
+                &opp.quote.base.canonical(),
+                &opp.quote.bridge.canonical(),
+            );
             let Some(pool) = &runtime.caller_pool else {
+                dispatch.finish(Outcome::Disabled);
                 return;
             };
 
@@ -39,6 +46,7 @@ impl Executor<ArbOpportunity> for TxExecutor {
             let reserved = if runtime.submit_enabled() {
                 let mut cache = runtime.path_cache.lock().await;
                 if !cache.try_reserve(path_key.clone()) {
+                    dispatch.finish(Outcome::Duplicate);
                     runtime
                         .stats
                         .txs_dedup_skipped
@@ -53,6 +61,7 @@ impl Executor<ArbOpportunity> for TxExecutor {
             let ctx = match runtime.connect().await {
                 Ok(c) => c,
                 Err(e) => {
+                    dispatch.finish(Outcome::Error);
                     if reserved {
                         runtime.path_cache.lock().await.release(&path_key);
                     }
@@ -60,6 +69,7 @@ impl Executor<ArbOpportunity> for TxExecutor {
                     return;
                 }
             };
+            dispatch.finish(Outcome::Passed);
 
             match try_execute_opportunity(
                 &ctx,

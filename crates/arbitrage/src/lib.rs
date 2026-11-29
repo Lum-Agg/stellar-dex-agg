@@ -8,6 +8,7 @@ pub mod dedup;
 pub mod diagnostics;
 pub mod economics;
 pub mod execute;
+pub mod funnel;
 pub mod invoke;
 pub mod keypair;
 pub mod local_quote;

@@ -44,9 +44,12 @@ pub async fn evaluate_bridge_pair(
     bridge: &TokenId,
     stats: &ArbStats,
 ) -> Result<Option<ArbOpportunity>> {
+    use crate::funnel::{Outcome, Stage};
     let bridge_id = bridge.canonical();
+    let timer = stats.funnel.start(Stage::Scan, &base.canonical(), &bridge_id);
     let max_in = resolve_max_amount_in(ctx, &base.canonical()).await;
     if max_in < ctx.config.min_amount_in {
+        timer.finish(Outcome::SizeCap);
         return Ok(None);
     }
 
@@ -63,6 +66,7 @@ pub async fn evaluate_bridge_pair(
         {
             Some(quote) => quote,
             None => {
+                timer.finish(Outcome::QuoteError);
                 stats.quote_failed.fetch_add(1, Ordering::Relaxed);
                 stats.record_bridge_quote_failed(&bridge_id);
                 return Ok(None);
@@ -72,6 +76,7 @@ pub async fn evaluate_bridge_pair(
         let probe = match quote_round_trip(ctx, base, bridge, ctx.config.probe_amount_in).await {
             Ok(probe) => probe,
             Err(error) => {
+                timer.finish(Outcome::QuoteError);
                 stats.quote_failed.fetch_add(1, Ordering::Relaxed);
                 stats.record_bridge_quote_failed(&bridge_id);
                 debug!(
@@ -108,11 +113,13 @@ pub async fn evaluate_bridge_pair(
     if profit < ctx.config.min_profit_for(&base.canonical()) {
         stats.unprofitable_quotes.fetch_add(1, Ordering::Relaxed);
         stats.record_bridge_unprofitable(&bridge_id);
+        timer.finish(Outcome::BelowProfit);
         return Ok(None);
     }
 
     stats.opportunities.fetch_add(1, Ordering::Relaxed);
     stats.record_bridge_opportunity(&bridge_id);
+    timer.finish(Outcome::Passed);
 
     let route_label = quote.route_label();
     info!(

@@ -86,6 +86,22 @@ pub fn apply_settlement(
             return Ok(false);
         }
     }
+    let elapsed_ms = u64::try_from(unix_seconds().saturating_sub(tx.submitted_at))
+        .ok()
+        .map(|seconds| seconds.saturating_mul(1000));
+    stats.funnel.record(
+        crate::funnel::Stage::Settlement,
+        &tx.base_token,
+        crate::funnel::bridge_from_route(&tx.route),
+        if !outcome.success {
+            crate::funnel::Outcome::Failed
+        } else if outcome.amount_out.is_none() || outcome.fee_stroops.is_none() {
+            crate::funnel::Outcome::AccountingMissing
+        } else {
+            crate::funnel::Outcome::Success
+        },
+        elapsed_ms,
+    );
     profit.record_settlement(tx, outcome);
     if outcome.success {
         stats.txs_succeeded.fetch_add(1, Ordering::Relaxed);
@@ -337,6 +353,10 @@ mod tests {
         assert_eq!(session["XLM"].gross_profit_stroops, 5);
         assert_eq!(session["XLM"].actual_fee_xlm_stroops, 7);
         assert_eq!(session["XLM"].net_profit_stroops(), -2);
+        let report = stats.funnel.test_report();
+        assert_eq!(report["rows"][0]["stage"], "settlement");
+        assert_eq!(report["rows"][0]["outcome"], "success");
+        assert_eq!(report["rows"][0]["count"], 1);
     }
 
     fn age_submission(ledger: &SubmissionLedger) {
