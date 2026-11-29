@@ -17,6 +17,10 @@ permissions:
 env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   linux-x86_64:
     name: Linux x86_64
@@ -27,34 +31,48 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Test publication guard
+        run: python3 -m unittest discover -s scripts -p test_publish_release.py
+
       - name: Select immutable release source
         run: |
           case "$RELEASE_TAG" in swap-api-v*) ;; *) exit 1 ;; esac
           # Keep the workflow revision's smoke checks while rebuilding an older tag.
           cp scripts/smoke-release-archives.sh "$RUNNER_TEMP/smoke-release-archives.sh"
+          cp scripts/publish-release.sh "$RUNNER_TEMP/publish-release.sh"
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
             git checkout --detach "refs/tags/$RELEASE_TAG"
           fi
           test "$(git rev-parse HEAD)" = "$(git rev-parse "$RELEASE_TAG^{}")"
           git rev-parse HEAD
 
+      - name: Check existing release
+        id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash "$RUNNER_TEMP/publish-release.sh" --check
+
       - name: Install Rust
+        if: steps.existing.outputs.exists != 'true'
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
 
       - name: Build release binaries
+        if: steps.existing.outputs.exists != 'true'
         run: |
           cargo build --locked --release -p lumagg-swap-api -p api-server -p market-data-worker -p analytics-indexer -p limit-keeper
           cargo build --locked --release -p arbitrage --bin lumagg-arbitrage-bot
 
       - name: Verify tag and binary version
+        if: steps.existing.outputs.exists != 'true'
         run: |
           tag_version="${RELEASE_TAG#swap-api-v}"
           binary_version="$(target/release/lumagg-swap-api --version | awk '{print $2}')"
           test "$tag_version" = "$binary_version"
 
       - name: Package release
+        if: steps.existing.outputs.exists != 'true'
         run: |
           swap_dir=lumagg-swap-api-linux-x86_64
           cluster_dir=lumagg-aggregator-linux-x86_64
@@ -133,18 +151,11 @@ jobs:
           sha256sum "$swap_dir.tar.gz" "$cluster_dir.tar.gz" "$arb_dir.tar.gz" "$keeper_dir.tar.gz" > SHA256SUMS
 
       - name: Smoke packaged archives
+        if: steps.existing.outputs.exists != 'true'
         run: bash "$RUNNER_TEMP/smoke-release-archives.sh"
 
       - name: Publish GitHub release
+        if: steps.existing.outputs.exists != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "$RELEASE_TAG" \
-            --verify-tag \
-            --generate-notes \
-            --title "LumAgg ${RELEASE_TAG#swap-api-v}" \
-            lumagg-swap-api-linux-x86_64.tar.gz \
-            lumagg-aggregator-linux-x86_64.tar.gz \
-            lumagg-arbitrage-bot-linux-x86_64.tar.gz \
-            lumagg-limit-keeper-linux-x86_64.tar.gz \
-            SHA256SUMS
+        run: bash "$RUNNER_TEMP/publish-release.sh"
