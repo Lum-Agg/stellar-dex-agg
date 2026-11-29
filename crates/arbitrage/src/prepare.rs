@@ -4,8 +4,8 @@ use {
     anyhow::{anyhow, Result},
     soroban_client::{
         network::{NetworkPassphrase, Networks},
-        transaction::{assemble_transaction, AccountBehavior, TransactionBehavior},
-        transaction_builder::{TransactionBuilder, TransactionBuilderBehavior, TIMEOUT_INFINITE},
+        transaction::{assemble_transaction, AccountBehavior, Transaction, TransactionBehavior},
+        transaction_builder::{TransactionBuilder, TransactionBuilderBehavior},
         xdr::{self, Limits, ReadXdr, WriteXdr},
         Options, Server,
     },
@@ -30,6 +30,9 @@ pub struct PreparedSimulation {
     /// Simulated Soroban `min_resource_fee` only (stroops).
     pub resource_fee_stroops: u128,
 }
+
+/// Arbitrage quotes are short-lived; never leave signed trades valid forever.
+const ARB_TRANSACTION_TTL_SECS: i64 = 120;
 
 fn scval_i128_to_u128(val: &xdr::ScVal) -> Option<u128> {
     match val {
@@ -232,6 +235,16 @@ pub async fn prepare_transaction_xdr(
     operations: &[sxdr::Operation],
     fee: u32,
 ) -> Result<PreparedSimulation> {
+    let tx = build_simulation_transaction(public_key, sequence, operations, fee)?;
+    simulate_and_assemble(rpc_url, &tx, fee).await
+}
+
+fn build_simulation_transaction(
+    public_key: &str,
+    sequence: u64,
+    operations: &[sxdr::Operation],
+    fee: u32,
+) -> Result<Transaction> {
     let mut account = soroban_client::account::Account::new(public_key, &sequence.to_string())
         .map_err(|e| anyhow!("invalid account/sequence: {}", e))?;
 
@@ -248,13 +261,16 @@ pub async fn prepare_transaction_xdr(
     }
 
     let tx = builder
-        .set_timeout(TIMEOUT_INFINITE)
+        .set_timeout(ARB_TRANSACTION_TTL_SECS)
         .map_err(|e| anyhow!("timeout: {}", e))?
         .build();
+    Ok(tx)
+}
 
+async fn simulate_and_assemble(rpc_url: &str, tx: &Transaction, fee: u32) -> Result<PreparedSimulation> {
     let server = rpc_server(rpc_url)?;
     let sim_response = server
-        .simulate_transaction(&tx, None)
+        .simulate_transaction(tx, None)
         .await
         .map_err(|e| anyhow!("simulate_transaction: {:?}", e))?;
 
@@ -278,7 +294,7 @@ pub async fn prepare_transaction_xdr(
     };
     let estimated_fee_stroops = u128::from(fee).saturating_add(resource_fee);
 
-    let prepared = assemble_transaction(&tx, sim_response).map_err(|e| anyhow!("assemble_transaction: {:?}", e))?;
+    let prepared = assemble_transaction(tx, sim_response).map_err(|e| anyhow!("assemble_transaction: {:?}", e))?;
 
     let envelope = prepared.to_envelope().map_err(|e| anyhow!("to_envelope: {}", e))?;
 
@@ -460,6 +476,23 @@ mod bridge_parse_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arbitrage_envelopes_have_a_short_finite_validity() {
+        let before = crate::submission_ledger::unix_seconds() as u64;
+        let tx = build_simulation_transaction("GCMDWFAHD6PYI5SI2N2M6XINZDITECUV4XN7LYQGOWKQSIMQPRNK2DLN", 7, &[], 100)
+            .unwrap();
+        let after = crate::submission_ledger::unix_seconds() as u64;
+        let xdr::TransactionEnvelope::Tx(envelope) = tx.to_envelope().unwrap() else {
+            panic!("expected v1 envelope");
+        };
+        let xdr::Preconditions::Time(bounds) = envelope.tx.cond else {
+            panic!("expected time bounds");
+        };
+        assert!(bounds.max_time.0 >= before + ARB_TRANSACTION_TTL_SECS as u64);
+        assert!(bounds.max_time.0 <= after + ARB_TRANSACTION_TTL_SECS as u64);
+        assert_eq!(envelope.tx.seq_num.0, 8);
+    }
 
     #[test]
     fn parses_i128_return_as_u128() {

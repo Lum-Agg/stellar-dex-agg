@@ -2,7 +2,7 @@
 
 use {
     anyhow::{Context, Result},
-    rusqlite::{params, Connection},
+    rusqlite::{params, Connection, OptionalExtension},
     std::{
         path::{Path, PathBuf},
         sync::Mutex,
@@ -208,6 +208,16 @@ impl SubmissionLedger {
 
     pub fn defer(&self, hash: &str, now: i64, history_required: bool, reason: &str) -> Result<()> {
         let connection = self.connection.lock().expect("submission ledger mutex poisoned");
+        let attempts: Option<i64> = connection
+            .query_row(
+                "SELECT check_attempts FROM submissions WHERE tx_hash = ?1",
+                [hash],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(attempts) = attempts else {
+            return Ok(());
+        };
         connection.execute(
             "UPDATE submissions SET updated_at = ?2, next_check_at = ?3,
              check_attempts = check_attempts + 1, status = ?4, failure_reason = ?5
@@ -215,7 +225,11 @@ impl SubmissionLedger {
             params![
                 hash,
                 now,
-                now + if history_required { 3600 } else { 30 },
+                now + if history_required {
+                    3600
+                } else {
+                    recovery_delay_seconds(attempts)
+                },
                 if history_required {
                     "HISTORY_REQUIRED"
                 } else {
@@ -279,6 +293,10 @@ impl SubmissionLedger {
     }
 }
 
+fn recovery_delay_seconds(previous_attempts: i64) -> i64 {
+    30_i64.saturating_mul(1_i64 << previous_attempts.clamp(0, 6)).min(1800)
+}
+
 pub(crate) fn unix_seconds() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -289,6 +307,29 @@ pub(crate) fn unix_seconds() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::SubmissionLedger;
+
+    #[test]
+    fn unresolved_retries_back_off_without_inventing_a_settlement() {
+        let ledger = SubmissionLedger::open(":memory:").unwrap();
+        ledger
+            .record_submitted(
+                "unknown", "caller", "route", "venue", "pool", 100, 120, 110, 9, "XLM", 0,
+            )
+            .unwrap();
+        let mut now = super::unix_seconds();
+        for delay in [30, 60, 120, 240, 480, 960, 1800, 1800] {
+            ledger.defer("unknown", now, false, "not found is not failure").unwrap();
+            assert!(ledger.pending(now + delay - 1, 1).unwrap().is_empty());
+            assert_eq!(ledger.pending(now + delay, 1).unwrap().len(), 1);
+            now += delay;
+        }
+        let c = ledger.connection.lock().unwrap();
+        let row: (String, Option<String>, Option<String>, i64) = c.query_row(
+            "SELECT status,actual_amount_out,actual_fee_stroops,check_attempts FROM submissions WHERE tx_hash='unknown'", [],
+            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+        assert_eq!(row, ("UNKNOWN".into(), None, None, 8));
+        assert_eq!(super::recovery_delay_seconds(i64::MAX), 1800);
+    }
 
     #[test]
     fn retries_are_fair_and_finalization_is_idempotent() {
