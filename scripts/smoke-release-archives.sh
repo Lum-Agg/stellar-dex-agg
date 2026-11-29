@@ -85,6 +85,9 @@ fi
 "$arb/lumagg-arbitrage-bot" --version
 "$keeper/lumagg-limit-keeper" --help
 cp "$keeper/lumagg-limit-keeper.toml" "$smoke_dir/keeper.toml"
+# These are syntax-only fixtures, not deployed keeper contracts. Use valid
+# StrKeys so checkpoint validation does not reject the template placeholders.
+perl -pi -e 's/escrow_contract = "CHANGE_ME"/escrow_contract = "CAS3J7GYLGXMF6TDJBBYYSE3HQ6BBSMLNUQ34T6TZMYMW2EVH34XOWMA"/; s/aggregator_contract = "CHANGE_ME"/aggregator_contract = "CC6QAV7JEG5MYRSPO5Z65E5G2M4ZB64BEG2ZXIZXL55TQT35JDI2LC6K"/' "$smoke_dir/keeper.toml"
 "$keeper/lumagg-limit-keeper" --config "$smoke_dir/keeper.toml" --check-config
 
 cp "$swap/lumagg-swap-api.toml" "$smoke_dir/swap-api.toml"
