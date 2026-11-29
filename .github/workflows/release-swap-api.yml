@@ -4,9 +4,18 @@ on:
   push:
     tags:
       - "swap-api-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing swap-api-v* tag to package without moving it"
+        required: true
+        type: string
 
 permissions:
   contents: write
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   linux-x86_64:
@@ -15,6 +24,19 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Select immutable release source
+        run: |
+          case "$RELEASE_TAG" in swap-api-v*) ;; *) exit 1 ;; esac
+          # Keep the workflow revision's smoke checks while rebuilding an older tag.
+          cp scripts/smoke-release-archives.sh "$RUNNER_TEMP/smoke-release-archives.sh"
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            git checkout --detach "refs/tags/$RELEASE_TAG"
+          fi
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "$RELEASE_TAG^{}")"
+          git rev-parse HEAD
 
       - name: Install Rust
         run: |
@@ -28,7 +50,7 @@ jobs:
 
       - name: Verify tag and binary version
         run: |
-          tag_version="${GITHUB_REF_NAME#swap-api-v}"
+          tag_version="${RELEASE_TAG#swap-api-v}"
           binary_version="$(target/release/lumagg-swap-api --version | awk '{print $2}')"
           test "$tag_version" = "$binary_version"
 
@@ -111,16 +133,16 @@ jobs:
           sha256sum "$swap_dir.tar.gz" "$cluster_dir.tar.gz" "$arb_dir.tar.gz" "$keeper_dir.tar.gz" > SHA256SUMS
 
       - name: Smoke packaged archives
-        run: ./scripts/smoke-release-archives.sh
+        run: bash "$RUNNER_TEMP/smoke-release-archives.sh"
 
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
+          gh release create "$RELEASE_TAG" \
             --verify-tag \
             --generate-notes \
-            --title "LumAgg ${GITHUB_REF_NAME#swap-api-v}" \
+            --title "LumAgg ${RELEASE_TAG#swap-api-v}" \
             lumagg-swap-api-linux-x86_64.tar.gz \
             lumagg-aggregator-linux-x86_64.tar.gz \
             lumagg-arbitrage-bot-linux-x86_64.tar.gz \
