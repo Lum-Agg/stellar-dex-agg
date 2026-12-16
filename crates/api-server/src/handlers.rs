@@ -186,7 +186,7 @@ pub struct QuoteData {
     /// Age of the oldest hydrated pool state used by this quote.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pool_state_age_ms: Option<u64>,
-    /// True when this response applied on-chain hop validation.
+    /// True only when every returned sub-route passed on-chain hop validation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub on_chain_validated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -317,12 +317,16 @@ pub async fn get_quote(State(state): State<AppState>, Query(params): Query<Quote
     let quote_result = state.quote_route_with_metadata(&request).await;
     let pool_state_age_ms = quote_result.oldest_pool_age_ms;
     let mut route = quote_result.route;
+    let mut on_chain_validated = on_chain_validate.then_some(false);
 
     if on_chain_validate && !route.sub_orders.is_empty() {
         let before = route.total_expected_out;
-        route = apply_on_chain_hop_validation(&state.rpc, &engine, route, slippage_bps).await;
+        let (validated_route, complete) = apply_on_chain_hop_validation(&state.rpc, &engine, route, slippage_bps).await;
+        route = validated_route;
+        on_chain_validated = Some(complete);
         tracing::debug!(
             on_chain_validate = true,
+            on_chain_validated = complete,
             before_out = before,
             after_out = route.total_expected_out,
             delta = before as i128 - route.total_expected_out as i128,
@@ -408,7 +412,7 @@ pub async fn get_quote(State(state): State<AppState>, Query(params): Query<Quote
                 snapshot_generated_at_ms: snapshot_meta.as_ref().map(|meta| meta.generated_at_ms),
                 snapshot_age_ms,
                 pool_state_age_ms,
-                on_chain_validated: on_chain_validate.then_some(true),
+                on_chain_validated,
                 debug: if include_debug {
                     route.debug.as_ref().map(|d| QuoteDebugData {
                         quoted_paths_count: d.quoted_paths_count,

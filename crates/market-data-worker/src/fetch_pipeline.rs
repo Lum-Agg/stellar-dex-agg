@@ -336,6 +336,7 @@ async fn execute_fetch_task(ctx: &FetchWorkerContext, task: FetchTask) -> Result
                 .map(|state| AquariusPoolStateValue {
                     pool_address: state.pool_address,
                     tokens: state.tokens,
+                    decimals: state.decimals,
                     reserves: state.reserves,
                     fee_bps: state.fee_bps,
                     is_stable: state.is_stable,

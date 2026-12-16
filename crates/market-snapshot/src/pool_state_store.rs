@@ -58,6 +58,9 @@ impl CometPoolStateValue {
 pub struct AquariusPoolStateValue {
     pub pool_address: String,
     pub tokens: Vec<String>,
+    /// Empty means unknown, not seven decimals; stable quotes must fail closed.
+    #[serde(default)]
+    pub decimals: Vec<u32>,
     pub reserves: Vec<u128>,
     pub fee_bps: u32,
     pub is_stable: bool,

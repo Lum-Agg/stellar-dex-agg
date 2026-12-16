@@ -89,10 +89,42 @@ fn aquarius_quote_state(value: &AquariusPoolStateValue) -> AquariusPoolQuoteStat
     AquariusPoolQuoteState {
         pool_address: value.pool_address.clone(),
         tokens: value.tokens.clone(),
+        decimals: value.decimals.clone(),
         reserves: value.reserves.clone(),
         fee_bps: value.fee_bps,
         is_stable: value.is_stable,
         amp: value.amp,
+    }
+}
+
+#[cfg(test)]
+mod precision_tests {
+    use super::*;
+
+    #[test]
+    fn pool_store_serialization_and_hydration_preserve_precision_order() {
+        let value = AquariusPoolStateValue {
+            pool_address: "fixture".into(),
+            tokens: vec!["six".into(), "seven".into()],
+            decimals: vec![6, 7],
+            reserves: vec![1_000_000_000, 10_000_000_000],
+            fee_bps: 30,
+            is_stable: true,
+            amp: 1500,
+            updated_at_ms: 123,
+        };
+        let wire = serde_json::to_string(&value).unwrap();
+        let decoded: AquariusPoolStateValue = serde_json::from_str(&wire).unwrap();
+        let state = aquarius_quote_state(&decoded);
+        assert_eq!(state.decimals, vec![6, 7]);
+        assert!(dex_adapters::quote_aquarius_pool(&state, "seven", "six", 100_000_000).is_some());
+
+        let mut legacy = serde_json::to_value(&value).unwrap();
+        legacy.as_object_mut().unwrap().remove("decimals");
+        let decoded: AquariusPoolStateValue = serde_json::from_value(legacy).unwrap();
+        assert!(
+            dex_adapters::quote_aquarius_pool(&aquarius_quote_state(&decoded), "seven", "six", 100_000_000).is_none()
+        );
     }
 }
 

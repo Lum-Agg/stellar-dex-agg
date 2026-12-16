@@ -96,6 +96,7 @@ pub async fn collect_aquarius_pool_state(aquarius: &AquariusAdapter) -> Vec<Aqua
         .map(|state| AquariusPoolStateValue {
             pool_address: state.pool_address,
             tokens: state.tokens,
+            decimals: state.decimals,
             reserves: state.reserves,
             fee_bps: state.fee_bps,
             is_stable: state.is_stable,

@@ -50,6 +50,9 @@ pub struct AquariusPoolQuoteState {
     pub pool_address: String,
     /// Token addresses in on-chain order (matches `get_reserves()` indices).
     pub tokens: Vec<String>,
+    /// Token precisions in the same order. Empty legacy metadata is unknown.
+    #[serde(default)]
+    pub decimals: Vec<u32>,
     pub reserves: Vec<u128>,
     pub fee_bps: u32,
     pub is_stable: bool,
@@ -77,7 +80,13 @@ pub fn quote_aquarius_pool(
     }
 
     let amount_out = if state.is_stable {
-        AquariusAdapter::stable_swap_quote_multi(&state.reserves, in_idx, out_idx, amount_in, state.fee_bps, state.amp)
+        crate::stable_math::StablePool {
+            reserves: state.reserves.clone(),
+            decimals: state.decimals.clone(),
+            amp: state.amp,
+            fee_bps: state.fee_bps,
+        }
+        .get_dy(in_idx, out_idx, amount_in)
     } else {
         let reserve_out = *state.reserves.get(out_idx)?;
         AquariusAdapter::constant_product_quote(amount_in, reserve_in, reserve_out, state.fee_bps)
@@ -101,6 +110,7 @@ struct PoolMeta {
     fee_bps: u32,
     /// All token addresses in order (for multi-token pools)
     all_tokens: Vec<String>,
+    decimals: Vec<u32>,
     /// All reserves in order (for multi-token pools)
     all_reserves: Vec<u128>,
     /// Amplification coefficient
@@ -111,6 +121,7 @@ pub struct AquariusAdapter {
     rpc: Arc<SorobanRpc>,
     pairs: RwLock<Vec<AdapterTradingPair>>,
     pool_meta: RwLock<HashMap<String, PoolMeta>>,
+    token_decimals: RwLock<HashMap<String, u32>>,
 }
 
 impl AquariusAdapter {
@@ -119,6 +130,7 @@ impl AquariusAdapter {
             rpc,
             pairs: RwLock::new(Vec::new()),
             pool_meta: RwLock::new(HashMap::new()),
+            token_decimals: RwLock::new(HashMap::new()),
         }
     }
 
@@ -151,7 +163,7 @@ impl AquariusAdapter {
 
         let pool = StablePool {
             reserves: reserves.to_vec(),
-            decimals: vec![7; reserves.len()], // All Stellar tokens are 7 decimals
+            decimals: vec![7; reserves.len()], // Convenience helper for explicitly seven-decimal inputs.
             amp,
             fee_bps,
         };
@@ -281,10 +293,18 @@ impl AquariusAdapter {
         };
         let fee_bps = self.fetch_pool_fee_bps(pool_address).await.unwrap_or(30);
 
+        let mut decimals = Vec::new();
+        if is_stable {
+            for token in &tokens {
+                decimals.push(self.fetch_token_decimals(token).await?);
+            }
+        }
+
         let meta = PoolMeta {
             is_stable,
             fee_bps,
             all_tokens: tokens.clone(),
+            decimals,
             all_reserves: reserves.clone(),
             amp,
         };
@@ -328,6 +348,21 @@ impl AquariusAdapter {
             .ok_or_else(|| anyhow::anyhow!("get_tokens empty for pool {}", pool_address))
     }
 
+    async fn fetch_token_decimals(&self, token: &str) -> Option<u32> {
+        if let Some(value) = self.token_decimals.read().await.get(token) {
+            return Some(*value);
+        }
+        let value = self.rpc.call_no_args(token, "decimals").await.ok()?;
+        let xdr::ScVal::U32(decimals) = value else {
+            return None;
+        };
+        if decimals > 37 {
+            return None;
+        }
+        self.token_decimals.write().await.insert(token.to_owned(), decimals);
+        Some(decimals)
+    }
+
     async fn fetch_pool_fee_bps(&self, pool_address: &str) -> Option<u32> {
         match self.rpc.call_no_args(pool_address, "get_fee_fraction").await {
             Ok(val) => parse_fee_bps_u32(&val),
@@ -364,15 +399,16 @@ impl AquariusAdapter {
         let meta_map = self.pool_meta.read().await;
         let mut out = Vec::new();
         for (pool_address, meta) in meta_map.iter() {
-            if meta.all_tokens.is_empty() ||
-                meta.all_reserves.len() != meta.all_tokens.len() ||
-                meta.all_reserves.iter().all(|&r| r == 0)
+            if meta.all_tokens.is_empty()
+                || meta.all_reserves.len() != meta.all_tokens.len()
+                || meta.all_reserves.iter().all(|&r| r == 0)
             {
                 continue;
             }
             out.push(AquariusPoolQuoteState {
                 pool_address: pool_address.clone(),
                 tokens: meta.all_tokens.clone(),
+                decimals: meta.decimals.clone(),
                 reserves: meta.all_reserves.clone(),
                 fee_bps: meta.fee_bps,
                 is_stable: meta.is_stable,
@@ -509,9 +545,9 @@ impl AquariusAdapter {
             meta_map.insert(addr.clone(), meta);
             for (pair, _) in edges {
                 let exists = pairs.iter().any(|p| {
-                    p.pool_address == pair.pool_address &&
-                        p.token_a.canonical() == pair.token_a.canonical() &&
-                        p.token_b.canonical() == pair.token_b.canonical()
+                    p.pool_address == pair.pool_address
+                        && p.token_a.canonical() == pair.token_a.canonical()
+                        && p.token_b.canonical() == pair.token_b.canonical()
                 });
                 if !exists {
                     pairs.push(pair);
@@ -614,18 +650,20 @@ impl DexAdapter for AquariusAdapter {
             is_stable: false,
             fee_bps: 30,
             all_tokens: vec![],
+            decimals: vec![],
             all_reserves: vec![],
             amp: DEFAULT_STABLE_AMP,
         });
         drop(meta_map);
 
-        if meta.all_tokens.len() >= 2 &&
-            meta.all_reserves.len() == meta.all_tokens.len() &&
-            meta.all_reserves.iter().any(|&r| r > 0)
+        if meta.all_tokens.len() >= 2
+            && meta.all_reserves.len() == meta.all_tokens.len()
+            && meta.all_reserves.iter().any(|&r| r > 0)
         {
             let state = AquariusPoolQuoteState {
                 pool_address: pool_address.to_string(),
                 tokens: meta.all_tokens,
+                decimals: meta.decimals,
                 reserves: meta.all_reserves,
                 fee_bps: meta.fee_bps,
                 is_stable: meta.is_stable,
@@ -665,7 +703,8 @@ impl DexAdapter for AquariusAdapter {
         };
 
         let amount_out = if meta.is_stable {
-            Self::stable_swap_quote_multi(&[reserve_in, reserve_out], 0, 1, amount_in, meta.fee_bps, meta.amp)
+            // A stable pool without canonical token precision metadata cannot be quoted safely.
+            return Ok(None);
         } else {
             Self::constant_product_quote(amount_in, reserve_in, reserve_out, meta.fee_bps)
         };
@@ -719,6 +758,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stable_quote_requires_precision_and_rejects_live_non_convergence() {
+        let mut state = AquariusPoolQuoteState {
+            pool_address: "CCCPRQ475IAG3SETBL5VTQDH7OPKW7PJMPDXN745QIPTQ2GDML34WFRS".into(),
+            tokens: vec!["yUSDT".into(), "USDC".into()],
+            decimals: vec![6, 7],
+            reserves: vec![25_964_818_888, 18_744],
+            fee_bps: 10,
+            is_stable: true,
+            amp: 1500,
+        };
+        assert!(quote_aquarius_pool(&state, "USDC", "yUSDT", 11_662_506).is_none());
+        state.decimals = vec![7, 7];
+        assert!(
+            quote_aquarius_pool(&state, "USDC", "yUSDT", 11_662_506).is_some(),
+            "old precision assumption reproduced a phantom quote"
+        );
+        state.decimals.clear();
+        assert!(quote_aquarius_pool(&state, "USDC", "yUSDT", 11_662_506).is_none());
+        let json = serde_json::to_value(&state).unwrap();
+        let mut legacy = json.as_object().unwrap().clone();
+        legacy.remove("decimals");
+        let legacy: AquariusPoolQuoteState = serde_json::from_value(serde_json::Value::Object(legacy)).unwrap();
+        assert!(quote_aquarius_pool(&legacy, "USDC", "yUSDT", 11_662_506).is_none());
+    }
+
+    #[test]
+    fn mixed_precision_balanced_stable_pool_uses_native_units() {
+        let state = AquariusPoolQuoteState {
+            pool_address: "fixture".into(),
+            tokens: vec!["six".into(), "seven".into()],
+            decimals: vec![6, 7],
+            reserves: vec![1_000_000_000, 10_000_000_000],
+            fee_bps: 30,
+            is_stable: true,
+            amp: 1500,
+        };
+        let out = quote_aquarius_pool(&state, "seven", "six", 100_000_000)
+            .unwrap()
+            .amount_out;
+        assert!(
+            out > 9_900_000 && out < 10_000_000,
+            "10 seven-decimal tokens should buy ~9.97 six-decimal tokens, got {out}"
+        );
+        let roundtrip: AquariusPoolQuoteState = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert_eq!(roundtrip.decimals, vec![6, 7]);
+    }
+
+    #[test]
     fn three_token_stableswap_matches_router_test_vector() {
         // liquidity_pool_router::test_stableswap_3_pool — equal 100M deposit per coin,
         // amp=6750.
@@ -738,6 +825,7 @@ mod tests {
         let state = AquariusPoolQuoteState {
             pool_address: "pool3".into(),
             tokens: vec![t0.into(), t1.into(), t2.into()],
+            decimals: vec![7, 7, 7],
             reserves: vec![100_0000000, 100_0000000, 100_0000000],
             fee_bps: 30,
             is_stable: true,
@@ -765,6 +853,7 @@ mod tests {
             &AquariusPoolQuoteState {
                 pool_address: "CBRXOYKXPQI4EEA6KA35TUIYN5OJLNWMTIVDOMNOIL2BG5Y5LEDHUU7V".into(),
                 tokens: vec![cbvd.into(), usdc.into()],
+                decimals: vec![7, 7],
                 reserves: vec![2092266080, 49103367],
                 fee_bps: 30,
                 is_stable: true,
@@ -781,6 +870,7 @@ mod tests {
             &AquariusPoolQuoteState {
                 pool_address: "CDYLKM3DGH5A6QA6QOIITPKG7C4DTZMS2HF75XURORACBHCR6AOE3K33".into(),
                 tokens: vec![xlm.into(), cbvd.into()],
+                decimals: vec![7, 7],
                 reserves: vec![80963820202, 13678306977],
                 fee_bps: 30,
                 is_stable: false,
