@@ -1,14 +1,15 @@
-use kanatoko::soroban_env_host::xdr::ScError;
-use kanatoko::soroban_sdk::{token::TokenClient, vec, Address, Vec};
-use kanatoko::{mainnet, AutoRunner, ScenarioFork};
+use kanatoko::{
+    mainnet,
+    soroban_env_host::xdr::ScError,
+    soroban_sdk::{token::TokenClient, vec, Address, Vec},
+    AutoRunner, ScenarioFork,
+};
 
 // Generated clients retain the deployed contract's argument lists.
 #[allow(clippy::too_many_arguments)]
 mod aggregator {
     use kanatoko::soroban_sdk;
-    soroban_sdk::contractimport!(
-        file = "target/wasm32v1-none/contract-release/aggregator_contract.wasm"
-    );
+    soroban_sdk::contractimport!(file = "target/wasm32v1-none/contract-release/aggregator_contract.wasm");
 }
 
 const ROUTER: &str = "CAG5LRYQ5JVEUI5TEID72EYOVX44TTUJT5BQR2J6J77FH65PCCFAJDDH";
@@ -17,10 +18,7 @@ const USDC: &str = "CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75";
 
 fn runner(name: &str) -> AutoRunner {
     mainnet()
-        .cache(format!(
-            "{}/fixtures/{name}.json",
-            env!("CARGO_MANIFEST_DIR")
-        ))
+        .cache(format!("{}/fixtures/{name}.json", env!("CARGO_MANIFEST_DIR")))
         .offline()
 }
 
@@ -49,13 +47,7 @@ fn setup(fork: &ScenarioFork<'_>) -> Setup {
     let token0: Address = fork.invoke(&pair, "token_0", ());
     let reserves: (i128, i128) = fork.invoke(&pair, "get_reserves", ());
     let input_index = u32::from(token0 != input);
-    let leg_amount = if input_index == 0 {
-        reserves.0
-    } else {
-        reserves.1
-    } / 100
-        / 1000
-        * 1000;
+    let leg_amount = if input_index == 0 { reserves.0 } else { reserves.1 } / 100 / 1000 * 1000;
     assert!(leg_amount > 1000);
     let user = fork.local_account("lumagg-soroswap-user");
     fork.fund_local_account(&user, i64::try_from(2 * leg_amount + 100_000_000).unwrap());
@@ -115,11 +107,7 @@ fn routes(fork: &ScenarioFork<'_>, p: &Setup, legs: u32) -> Vec<aggregator::SubR
 // between legs. Inputs are multiples of 1000, avoiding a fractional fee.
 fn quote(fork: &ScenarioFork<'_>, p: &Setup, legs: u32) -> i128 {
     let (r0, r1): (i128, i128) = fork.invoke(&p.pair, "get_reserves", ());
-    let (mut reserve_in, mut reserve_out) = if p.input_index == 0 {
-        (r0, r1)
-    } else {
-        (r1, r0)
-    };
+    let (mut reserve_in, mut reserve_out) = if p.input_index == 0 { (r0, r1) } else { (r1, r0) };
     let router = fork.contract(ROUTER);
     let mut total = 0;
     for _ in 0..legs {
@@ -164,6 +152,7 @@ fn split_legs_use_updated_reserves_of_the_same_real_pair() {
             let before = state(fork, &p);
             assert_eq!(&before.balances[2..4], &[0, 0]);
             let isolated_leg = quote(fork, &p, 1);
+            let expected = quote(fork, &p, 2);
             assert_eq!(state(fork, &p), before);
             let output: i128 = fork.invoke(
                 &p.aggregator,
@@ -174,6 +163,7 @@ fn split_legs_use_updated_reserves_of_the_same_real_pair() {
             // makes the second same-direction leg less favorable after the first.
             assert!(output > isolated_leg);
             assert!(output < 2 * isolated_leg);
+            assert_eq!(output, expected);
             assert_settled(fork, &p, &before, output);
             println!(
                 "isolated={isolated_leg}, split={output}, input_per_leg={}",
@@ -195,13 +185,7 @@ fn aggregate_minimum_is_inclusive_and_rejection_preserves_pool_state() {
                 .try_invoke::<i128>(
                     &p.aggregator,
                     "swap",
-                    (
-                        &p.user,
-                        &p.input,
-                        &p.output,
-                        routes(fork, &p, 2),
-                        expected + 1,
-                    ),
+                    (&p.user, &p.input, &p.output, routes(fork, &p, 2), expected + 1),
                 )
                 .unwrap_err();
             assert_eq!(failure.error, Some(ScError::Contract(8)));

@@ -10,7 +10,7 @@ If both legs of a split trade use the same XLM/USDC pair, the first leg moves th
 
 The second test sets the aggregate minimum one unit above the sequential quote. It checks error 8 and the trader, aggregator and pool balances and pair reserves. Retrying with the exact minimum succeeds. The Protocol 30 captures are from mainnet ledgers 65646134 (split) and 65646133 (minimum). Authorization is mocked locally.
 
-[Read the Rust assertions](tests/soroswap.rs#L160).
+[Read the Rust assertions](tests/soroswap.rs#L148).
 
 ## Reproduce locally
 
