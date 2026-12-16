@@ -8,4 +8,4 @@ publish = false
 [workspace]
 
 [dev-dependencies]
-kanatoko = "30.1"
+kanatoko = "30.1.1"
